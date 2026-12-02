@@ -49,6 +49,7 @@
 <button onclick="openRecipeModal()" class="bg-gray-800 py-3 rounded-xl border border-gray-700 text-gray-100 font-bold text-xs">📂 讀取配方</button>
 <button onclick="saveCurrentRecipe()" class="bg-gray-800 py-3 rounded-xl border border-gray-700 text-gold font-bold text-xs">💾 儲存計算</button>
 </div>
+<button type="button" onclick="downloadLegacyBackup()" class="w-full mb-4 bg-gray-800 py-3 rounded-xl border border-gray-700 text-gray-100 font-bold text-xs">匯出本機資料備份</button>
 <div class="bg-gray-800 rounded-lg p-4 mb-4 flex justify-between items-center border border-gray-700"><p class="text-sm text-gold font-bold">配方試算控制台</p><button onclick="openDbModal()" class="text-xs text-gray-300 border border-gray-600 px-4 py-2 rounded-lg font-bold">⚙️ 管理原料庫</button></div>
 <div class="bg-gray-800 rounded-lg shadow-lg overflow-hidden mb-8 border border-gray-700">
 <div class="p-5 border-b border-gray-700"><label class="block text-[10px] font-bold text-gold uppercase mb-2">產品名稱</label><input type="text" id="productName" placeholder="例如：雪花冰磚" class="input-std text-lg font-bold"></div>
@@ -92,6 +93,51 @@ function renderDbList(){const c=document.getElementById('dbList');c.innerHTML=''
 function editDbItem(i){const it=dbItems[i];document.getElementById('dbName').value=it.name;document.getElementById('dbPrice').value=it.price;document.getElementById('dbWeight').value=it.weight;document.getElementById('dbUnit').value=it.unit||'';document.getElementById('editIndex').value=i;document.getElementById('saveDbBtn').innerText="確認更新"}
 function askDeleteDb(i){hazukiConfirm('確定要刪除此庫存原料資料嗎？',()=>{dbItems.splice(i,1);saveDb();renderDbList();resetDbInput()})}
 function resetDbInput(){document.getElementById('dbName').value='';document.getElementById('dbPrice').value='';document.getElementById('dbWeight').value='';document.getElementById('dbUnit').value='';document.getElementById('editIndex').value='-1';document.getElementById('saveDbBtn').innerText="儲存數據"}
+function readLegacyList(key) {
+  const raw = localStorage.getItem(key);
+  if (raw === null) throw new Error('Missing legacy storage');
+  const items = JSON.parse(raw);
+  const objectRecord = item => item && typeof item === 'object' && !Array.isArray(item);
+  if (!Array.isArray(items) || !items.every(item => objectRecord(item) &&
+    typeof item.name === 'string' &&
+    (key !== RECIPE_KEY || item.mode === 'resale' || (Array.isArray(item.items) && item.items.every(objectRecord))))) {
+    throw new Error('Invalid legacy storage');
+  }
+  return {raw, items};
+}
+
+async function legacyDataDigest(raw) {
+  const bytes = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(raw));
+  return Array.from(new Uint8Array(bytes), value => value.toString(16).padStart(2, '0')).join('');
+}
+
+async function buildLegacyBackup() {
+  const database = readLegacyList(DB_KEY);
+  const recipes = readLegacyList(RECIPE_KEY);
+  const [dbHash, recipeHash] = await Promise.all([legacyDataDigest(database.raw), legacyDataDigest(recipes.raw)]);
+  return {
+    format: 'Hazuki-Boss-local-backup-v1',
+    entries: {
+      [DB_KEY]: {raw: database.raw, count: database.items.length, sha256: dbHash},
+      [RECIPE_KEY]: {raw: recipes.raw, count: recipes.items.length, sha256: recipeHash},
+    },
+  };
+}
+
+async function downloadLegacyBackup() {
+  try {
+    const backup = await buildLegacyBackup();
+    const url = URL.createObjectURL(new Blob([JSON.stringify(backup)], {type:'application/json'}));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'Hazuki-Boss-backup-' + new Date().toISOString().slice(0,10) + '.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 30000);
+  } catch {
+    alert('無法完整讀取或驗證本機資料。請保留現在的瀏覽器資料，暫停切換版本。');
+  }
+}
+
 function doLogin(){const u=document.getElementById('loginUser').value.trim(),p=document.getElementById('loginPass').value;if(u==='Boss'&&p==='85888588'){document.getElementById('loginScreen').style.display='none';document.getElementById('mainApp').style.display='block';try{loadDb();loadRecipes();addIngredientRow();}catch(e){}}else{document.getElementById('loginErr').innerText='帳號或密碼錯誤，請再試一次';document.getElementById('loginPass').value=''}}
 // 資料初始化
 (function(){
