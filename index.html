@@ -457,6 +457,7 @@ button.record-main:hover { background:var(--soft); }
   #productHome .home-card-primary .task-copy strong { font-size:1.15rem; }
   #productHome .home-card .task-copy small { font-size:.75rem; }
 }
+.ingredient-price-source { margin:.5rem 0 0; font-size:.78rem; color:var(--muted); }
 </style>
 <style>
 #loginScreen {
@@ -737,6 +738,7 @@ button.record-main:hover { background:var(--soft); }
           <div><label for="dbUnit">單位</label><input type="text" id="dbUnit" placeholder="如 g"></div>
           <button id="saveDbBtn" onclick="saveDbItem()" class="button button-primary">儲存數據</button>
         </div>
+        <p class="ingredient-price-source">修改原料的進貨價或包裝規格後，配方會按最新資料重算，原本用量照舊。</p>
         <div id="dbList" class="records"></div>
       </div>
     </div>
@@ -770,11 +772,21 @@ let lastSavedDraft='';
 function draftSignature(){
   const fields=Array.from(field('productEditor').querySelectorAll('input')).filter(input=>{
     const row=input.closest('[id^="row-"]');
-    if(row)return currentMode==='recipe'&&row.style.display!=='none';
+    if(row){
+      if(currentMode!=='recipe'||row.style.display==='none')return false;
+      const ingredient=ingredients[Number(row.id.slice(4))];
+      if(ingredient.manualPrice)return true;
+      return !/^(price|weight|unit-label-weight)-/.test(input.id);
+    }
     if(input.id==='pricingCost')return currentMode==='resale';
     return input.id!=='batchYield'||currentMode==='recipe';
   });
-  return JSON.stringify([currentMode,...fields.map(input=>[input.id,input.value,input.validity.badInput])]);
+  return JSON.stringify([currentMode,...fields.map(input=>{
+    const id=input.id;
+    const value=id.startsWith('unit-label-used-')
+      ? normalizeUnit(input.value||field(id.replace('used','weight')).value) : input.value;
+    return [id,value,input.validity.badInput];
+  })]);
 }
 
 function showProductEditor(title){
@@ -898,6 +910,8 @@ function saveCurrentRecipe(){
       const usedUnit=field('unit-label-used-'+id).value.trim();
       const item={name:ingredientName,price:field('price-'+id).value,weight:field('weight-'+id).value,used,unit};
       if(usedUnit)item.usedUnit=usedUnit;
+      if(ingredients[id].manualPrice)item.priceMode='manual';
+      else if(ingredients[id].sourceId)item.sourceId=ingredients[id].sourceId;
       recipe.items.push(item);
     }
     if(!recipe.items.length)return alert('請填寫配方內容');
@@ -1031,6 +1045,7 @@ function loadRecipeIntoCalculator(idx){
       field('pricingCost').value=recipe.pricingCost??'';
       calculatePricing();
     }else{
+      loadDb();
       recipe.items.forEach((item,i)=>{
         addIngredientRow();
         field('name-'+i).value=item.name;
@@ -1039,7 +1054,11 @@ function loadRecipeIntoCalculator(idx){
         field('used-'+i).value=item.used;
         field('unit-label-weight-'+i).value=item.unit??'';
         field('unit-label-used-'+i).value=item.usedUnit??'';
+        ingredients[i].manualPrice=item.priceMode==='manual';
+        ingredients[i].sourceId=item.sourceId;
+        ingredients[i].purchase=purchaseSnapshot(i);
       });
+      refreshLinkedIngredientPrices();
       setMode('recipe');
       resaleCost='';
     }
@@ -1207,13 +1226,13 @@ function formatSignedAmount(amount){
 
 function addIngredientRow(){
   const id=ingredients.length;
-  ingredients.push({id});
+  ingredients.push({id,manualPrice:true});
   const row=document.createElement('div');
   row.className='ingredient';
   row.id='row-'+id;
   let choices='<option value="">從原料庫選擇</option>';
   for(const item of dbItems){
-    const safeName=String(item.name).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+    const safeName=ingredientOptionLabel(item).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
     const value=encodeURIComponent(JSON.stringify(item)).replace(/'/g,'%27');
     choices+=`<option value='${value}'>${safeName}</option>`;
   }
@@ -1223,14 +1242,14 @@ function addIngredientRow(){
       <button class="icon-close" aria-label="移除此項原料" onclick="removeRow(${id})">×</button>
     </div>
     <label for="name-${id}">原料品名</label>
-    <input type="text" id="name-${id}" placeholder="例如：砂糖">
+    <input type="text" id="name-${id}" placeholder="例如：砂糖" oninput="useManualIngredientPrice(${id})">
     <div class="ingredient-fields">
-      <div><label for="price-${id}">進貨單價</label><input type="number" id="price-${id}" min="0" step="any" inputmode="decimal" oninput="calculateAll()" placeholder="$"></div>
+      <div><label for="price-${id}">進貨單價</label><input type="number" id="price-${id}" min="0" step="any" inputmode="decimal" oninput="useManualIngredientPrice(${id})" placeholder="$"></div>
       <div>
         <label for="weight-${id}">進貨規格</label>
         <div class="quantity">
-          <input type="number" id="weight-${id}" min="0" step="any" inputmode="decimal" oninput="calculateAll()">
-          <input type="text" id="unit-label-weight-${id}" class="unit" aria-label="進貨單位" placeholder="單位" oninput="calculateAll()">
+          <input type="number" id="weight-${id}" min="0" step="any" inputmode="decimal" oninput="useManualIngredientPrice(${id})">
+          <input type="text" id="unit-label-weight-${id}" class="unit" aria-label="進貨單位" placeholder="單位" oninput="useManualIngredientPrice(${id})">
         </div>
       </div>
       <div>
@@ -1244,9 +1263,95 @@ function addIngredientRow(){
     <div class="ingredient-foot">
       <p id="row-message-${id}" class="notice" role="status" hidden></p>
       <span>原料小計</span><b>$ <span id="subtotal-${id}">0.0</span></b>
-    </div>`;
+    </div>
+    <p id="price-source-${id}" class="ingredient-price-source" role="status" hidden></p>`;
   field('ingredientsList').appendChild(row);
 }
+function ingredientNameKey(value){
+  return String(value??'').normalize('NFKC').trim().toLowerCase();
+}
+
+function ingredientOptionLabel(item){
+  const name=String(item.name);
+  const key=ingredientNameKey(name);
+  if(!dbItems.some(other=>other!==item&&ingredientNameKey(other.name)===key))return name;
+  return name+' · '+item.weight+(item.unit||'')+' · $'+item.price;
+}
+
+function purchaseSpecMatches(first,second){
+  const firstWeight=Number(first.weight), secondWeight=Number(second.weight);
+  if(!(firstWeight>0&&secondWeight>0&&Number.isFinite(firstWeight)&&Number.isFinite(secondWeight)))return false;
+  const firstUnit=normalizeUnit(String(first.unit??'')), secondUnit=normalizeUnit(String(second.unit??''));
+  if(firstUnit===secondUnit)return firstWeight===secondWeight;
+  const firstMeasure=units.get(firstUnit), secondMeasure=units.get(secondUnit);
+  return Boolean(firstMeasure&&secondMeasure&&firstMeasure.group===secondMeasure.group
+    && firstWeight*firstMeasure.factor===secondWeight*secondMeasure.factor);
+}
+
+function purchaseSnapshot(id){
+  return {name:field('name-'+id).value,price:field('price-'+id).value,
+    weight:field('weight-'+id).value,unit:field('unit-label-weight-'+id).value};
+}
+
+function purchaseUnitsCompatible(first,second){
+  const a=normalizeUnit(String(first??'')), b=normalizeUnit(String(second??''));
+  const firstMeasure=units.get(a), secondMeasure=units.get(b);
+  return a===b||Boolean(firstMeasure&&secondMeasure&&firstMeasure.group===secondMeasure.group);
+}
+
+function useManualIngredientPrice(id){
+  const row=ingredients[id];
+  row.manualPrice=true;
+  row.sourceId=undefined;
+  showIssue(field('price-source-'+id),'');
+  calculateAll();
+}
+
+function samePurchaseSource(description,source){
+  return ingredientNameKey(description.name)===ingredientNameKey(source.name)
+    &&purchaseSpecMatches(description,source);
+}
+
+function refreshLinkedIngredientPrices(){
+  for(const row of ingredients){
+    const {id,purchase}=row;
+    if(row.manualPrice||!purchase||field('row-'+id).style.display==='none')continue;
+    const matches=dbItems.filter(item=>row.sourceId
+      ? item.sourceId===row.sourceId
+      : (item.previousPacks?.length?item.previousPacks:[item]).some(pack=>samePurchaseSource(pack,purchase)));
+    const [match]=matches;
+    const live=matches.length===1&&match.followPrice===true;
+    const compatible=live&&purchaseUnitsCompatible(purchase.unit,match.unit);
+    const follows=compatible&&match.price!==''&&match.price!=null
+      &&Number.isFinite(Number(match.price))&&Number(match.price)>=0
+      &&Number.isFinite(Number(match.weight))&&Number(match.weight)>0;
+    const next=follows?match:purchase;
+    const unit=field('unit-label-weight-'+id);
+    const usedUnit=field('unit-label-used-'+id);
+    // Preserve the unit of the quantity already entered when the purchase unit changes.
+    if(!usedUnit.value&&unit.value&&normalizeUnit(unit.value)!==normalizeUnit(String(next.unit??''))){
+      usedUnit.value=unit.value;
+    }
+    field('price-'+id).value=next.price;
+    field('weight-'+id).value=next.weight;
+    unit.value=next.unit||'';
+    if(follows&&match.sourceId)row.sourceId=match.sourceId;
+
+    let note='';
+    if(follows)note='進貨單價與規格已同步原料庫';
+    else if(live&&!compatible)note='新舊進貨單位無法換算，沿用配方原價與規格';
+    else if(row.sourceId&&!matches.length)note='原料庫找不到已連結的品項，沿用配方原價與規格';
+    else if(matches.length>1&&matches.some(item=>item.followPrice===true)){
+      note='有多筆原料符合，沿用配方原價與規格';
+    }
+    showIssue(field('price-source-'+id),note);
+  }
+}
+
+function newIngredientSourceId(){
+  return globalThis.crypto?.randomUUID?.()??Date.now().toString(36)+'-'+Math.random().toString(36).slice(2);
+}
+
 function fillRowFromDb(index,value){
   if(!value)return;
   const item=JSON.parse(decodeURIComponent(value));
@@ -1264,6 +1369,10 @@ function fillRowFromDb(index,value){
   field('weight-'+index).value=item.weight;
   purchaseUnit.value=item.unit||'';
   usedUnit.value='';
+  ingredients[index].manualPrice=false;
+  ingredients[index].sourceId=item.sourceId;
+  ingredients[index].purchase=purchaseSnapshot(index);
+  refreshLinkedIngredientPrices();
   calculateAll();
 }
 function removeRow(i){document.getElementById('row-'+i).style.display='none';document.getElementById('price-'+i).value=0;document.getElementById('used-'+i).value=0;calculateAll()}
@@ -1290,8 +1399,16 @@ function saveDbItem(){
       alert('原料庫已在另一個分頁更新。請從列表重新選擇要修改的原料。');
       return;
     }
-    if(index>=0)dbItems[index]=item;
-    else dbItems.push(item);
+    if(index>=0){
+      const previous=dbItems[index];
+      const samePack=samePurchaseSource(previous,item);
+      const previousPacks=previous.previousPacks??[];
+      const priorPack={name:previous.name,weight:previous.weight,unit:previous.unit};
+      const keepPrior=!samePack&&!previousPacks.some(pack=>samePurchaseSource(pack,priorPack));
+      dbItems[index]={...previous,...item,sourceId:previous.sourceId??newIngredientSourceId(),
+        previousPacks:keepPrior?[...previousPacks,priorPack]:previousPacks,
+        followPrice:previous.followPrice===true||!samePack||Number(previous.price)!==price};
+    }else dbItems.push({...item,sourceId:newIngredientSourceId()});
     saveDb();
     renderDbList();
     resetDbInput();
@@ -1304,11 +1421,19 @@ function refreshIngredientOptions(){
     const selected=select.value;
     select.replaceChildren(new Option('▼ 快速選擇原料...',''));
     for(const item of dbItems){
-      select.add(new Option(item.name,encodeURIComponent(JSON.stringify(item))));
+      select.add(new Option(ingredientOptionLabel(item),encodeURIComponent(JSON.stringify(item))));
     }
     if(Array.from(select.options).some(option=>option.value===selected))select.value=selected;
   }
+  refreshLinkedIngredientPrices();
+  calculateAll();
 }
+window.addEventListener('storage',event=>{
+  if(event.key!==DB_KEY)return;
+  loadDb();
+  updateHomeCounts();
+  refreshIngredientOptions();
+});
 function renderDbList(){
   const list=field('dbList');
   list.innerHTML='';
